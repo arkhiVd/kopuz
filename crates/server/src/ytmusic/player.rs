@@ -69,6 +69,13 @@ pub struct YtStreamInfo {
 /// Refetched on process restart.
 static VISITOR_DATA: OnceCell<String> = OnceCell::const_new();
 
+// LOCAL PATCH: tokenized yt-dlp URLs are expensive to resolve but remain valid
+// long enough to prefetch the next queued track. Cache them briefly so the
+// foreground transition reuses the URL prepared by the event pump.
+static YTDLP_STREAM_CACHE: OnceLock<Mutex<HashMap<String, (Instant, YtStreamInfo)>>> =
+    OnceLock::new();
+const YTDLP_STREAM_TTL: Duration = Duration::from_secs(10 * 60);
+
 async fn visitor_data(cookies: Option<&str>) -> Result<&'static str, String> {
     VISITOR_DATA
         .get_or_try_init(|| async { innertube::visitor_id(cookies).await })
@@ -81,6 +88,19 @@ async fn visitor_data(cookies: Option<&str>) -> Result<&'static str, String> {
 /// ANDROID_VR bare.
 #[tracing::instrument(name = "yt.resolve", skip(cookies), fields(video_id = %video_id, anon = cookies.is_none()))]
 pub async fn resolve(video_id: &str, cookies: Option<&str>) -> Result<YtStreamInfo, String> {
+    // LOCAL PATCH: this signed-in account is known to be free-tier and the
+    // native ANDROID_VR paths are consistently bot-challenged on this network.
+    // Go directly to the private mweb + GVS-PoToken resolver instead of paying
+    // for WEB_REMIX decipher plus three doomed ANDROID_VR round-trips first.
+    // Preserve the complete native chain below as a fallback if yt-dlp or the
+    // private provider is unavailable.
+    if cookies.is_some() {
+        match try_ytdlp_resolve(video_id).await {
+            Ok(info) => return Ok(info),
+            Err(e) => tracing::warn!(error = %e, "fast yt-dlp path failed — trying native clients"),
+        }
+    }
+
     // A Premium *subscription* — not merely being signed in — is what exempts a
     // stream from a PO token. The signal is the itag: subscribers get 774-class
     // Opus; a signed-in *free* account gets the same 251 as anon and still 403s
@@ -100,7 +120,15 @@ pub async fn resolve(video_id: &str, cookies: Option<&str>) -> Result<YtStreamIn
         // non-Premium — but only when a pot can actually be minted (the decipher
         // stream is our fallback when it can't). Saves a /player round-trip per
         // track once the account's tier is learned.
-        let skip = uid.as_deref().is_some_and(known_non_premium) && botguard::is_available();
+        //
+        // LOCAL PATCH: never skip. On IPs where YouTube bot-challenges the
+        // ANDROID_VR clients (playability LOGIN_REQUIRED "Sign in to confirm
+        // you're not a bot"), the pot path fails every time, and this skip
+        // discarded the only working fallback whenever the tier memo said
+        // "free" — playback then failed outright for 30 minutes at a stretch.
+        // Always pay the extra /player round-trip instead.
+        #[allow(unused_variables)]
+        let skip = false;
         if !skip {
             match try_native_decipher(video_id, cookies).await {
                 Ok(info) if is_premium_itag(info.itag) => {
@@ -182,15 +210,175 @@ pub async fn resolve(video_id: &str, cookies: Option<&str>) -> Result<YtStreamIn
             Err(e) => last_err = format!("{}: {e}", client.client_name),
         }
     }
+    // LOCAL PATCH: prefer the private mweb + GVS-PoToken yt-dlp fallback over
+    // the sequential decipher URL. Its tokenized URL supports HTTP ranges, so
+    // Symphonia can probe and begin playback without buffering the whole file.
+    match try_ytdlp_resolve(video_id).await {
+        Ok(info) => return Ok(info),
+        Err(e) => last_err = format!("{last_err}; yt-dlp: {e}"),
+    }
     if let Some(mut info) = decipher_fallback {
         tracing::warn!(
-            "no content pot available (minter not running?) — using the non-Premium decipher \
-             stream sequentially (range requests 403 without a pot, so seeking is disabled)"
+            "tokenized yt-dlp fallback failed — using the non-Premium decipher stream \
+             sequentially (range requests 403 without a pot, so seeking is disabled)"
         );
         info.range_safe = false;
         return Ok(info);
     }
     Err(format!("all stream paths failed; last error: {last_err}"))
+}
+
+/// Locate a yt-dlp binary: PATH first, then common user/local installs
+/// (desktop launches often run with a minimal PATH).
+fn find_ytdlp() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let p = dir.join("yt-dlp");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for dir in [".local/bin", "bin", ".cargo/bin"] {
+            let p = std::path::Path::new(&home).join(dir).join("yt-dlp");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    for p in ["/usr/local/bin/yt-dlp", "/usr/bin/yt-dlp"] {
+        let p = std::path::PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Last-resort stream resolve through the local `yt-dlp` binary. yt-dlp's
+/// client chain (tv client + its own PO-token handling) keeps working on IPs
+/// where the raw InnerTube clients used above are bot-challenged. The
+/// resolved URL plays from the start but 403s on deep/seek ranges without a
+/// content pot, so `range_safe` stays false.
+async fn try_ytdlp_resolve(video_id: &str) -> Result<YtStreamInfo, String> {
+    let cache = YTDLP_STREAM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((at, info)) = guard.get(video_id)
+        && at.elapsed() < YTDLP_STREAM_TTL
+    {
+        tracing::debug!(video_id, "yt-dlp stream cache hit");
+        return Ok(info.clone());
+    }
+
+    let bin = find_ytdlp().ok_or("yt-dlp binary not found")?;
+    let home = std::env::var("HOME").map_err(|_| "HOME is not set")?;
+    let provider = std::path::Path::new(&home).join(".local/share/kopuz/yt-pot-provider");
+    let plugins = provider.join("plugins");
+    let extractor_args = format!(
+        "youtubepot-bgutilscript:server_home={}",
+        provider.join("server-repo/server").display()
+    );
+    if !plugins.is_dir() {
+        return Err(format!(
+            "private PO-token plugin not found at {}",
+            plugins.display()
+        ));
+    }
+    let watch = format!("https://music.youtube.com/watch?v={video_id}");
+    let job = tokio::process::Command::new(&bin)
+        .arg("--plugin-dirs")
+        .arg(&plugins)
+        .args([
+            "--remote-components",
+            "ejs:github",
+            "--extractor-args",
+            "youtube:player_client=mweb",
+            "--extractor-args",
+            &extractor_args,
+            "--no-warnings",
+            "--no-playlist",
+            "--skip-download",
+            "-f",
+            "bestaudio[ext=webm]/bestaudio",
+            "--print",
+            "%(url)s",
+            "--print",
+            "%(format_id)s",
+            "--print",
+            "%(ext)s",
+            "--print",
+            "%(bitrate)s",
+            "--print",
+            "%(duration)s",
+            "--print",
+            "%(filesize,filesize_approx)s",
+            &watch,
+        ])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), job)
+        .await
+        .map_err(|_| "yt-dlp timed out after 60s")?
+        .map_err(|e| format!("spawn: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let last = stderr
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .last()
+            .unwrap_or("")
+            .to_string();
+        return Err(format!("exit {}: {last}", out.status));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let url = lines.next().unwrap_or_default().to_string();
+    if !url.starts_with("http") {
+        return Err(format!("unexpected yt-dlp output: {url}"));
+    }
+    let itag = lines.next().and_then(|s| s.parse::<u32>().ok());
+    let ext = lines.next().unwrap_or_default().to_string();
+    let bitrate = lines.next().and_then(|s| s.parse::<u32>().ok());
+    let duration_secs = lines
+        .next()
+        .and_then(|s| s.parse::<f64>().ok())
+        .map(|d| d as u64);
+    let content_length = lines
+        .next()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|v| *v > 0);
+    let format = if ext == "webm" {
+        AudioFormat::Webm
+    } else {
+        AudioFormat::M4a
+    };
+    tracing::info!(
+        video_id = %video_id,
+        itag = itag.unwrap_or(0),
+        kbps = bitrate.unwrap_or(0) / 1000,
+        "stream resolved (yt-dlp fallback)"
+    );
+    let info = YtStreamInfo {
+        url,
+        format,
+        // googlevideo serves these URLs to a standard browser UA.
+        user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+                     Chrome/131.0.0.0 Safari/537.36"
+            .to_string(),
+        content_length,
+        duration_secs,
+        bitrate,
+        itag,
+        // The private mweb provider supplies a content-bound GVS PoToken;
+        // verified deep range requests return HTTP 206, so playback can probe
+        // and start immediately instead of buffering the full track.
+        range_safe: true,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(video_id.to_string(), (Instant::now(), info.clone()));
+    }
+    Ok(info)
 }
 
 /// A Premium *subscription* yields 774-class Opus and is PO-token-exempt. Any
@@ -237,6 +425,7 @@ fn account_premium() -> &'static Mutex<HashMap<String, (Instant, bool)>> {
     ACCOUNT_PREMIUM.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[allow(dead_code)] // LOCAL PATCH: bypassed by the always-decipher change above
 fn known_non_premium(user_id: &str) -> bool {
     matches!(
         account_premium().lock().ok().and_then(|m| m.get(user_id).copied()),

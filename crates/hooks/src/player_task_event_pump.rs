@@ -23,6 +23,7 @@ pub(super) fn use_player_event_pump(ctrl: PlayerController, mut config: Signal<A
         #[cfg(target_os = "macos")]
         let mut last_now_playing_refresh = std::time::Instant::now();
         let mut last_lyrics_prefetch_track: Option<String> = None;
+        let mut last_stream_prefetch_track: Option<String> = None;
 
         async move {
             let mut last_progress_secs: u64 = u64::MAX;
@@ -145,6 +146,34 @@ pub(super) fn use_player_event_pump(ctrl: PlayerController, mut config: Signal<A
                                 }
                             });
                         }
+                    }
+                }
+
+                // LOCAL PATCH: resolve the next YouTube track while the current
+                // one is playing. The YT resolver caches its tokenized URL, so
+                // the foreground transition becomes a cache hit instead of
+                // spawning yt-dlp and minting a GVS PoToken after track end.
+                let stream_prefetch = {
+                    let current_idx = *ctrl.current_queue_index.read();
+                    ctrl.get_track_at(current_idx + 1)
+                };
+                if let Some(next_track) = stream_prefetch {
+                    let uid = next_track.id.uid().to_string();
+                    if let crate::playback_ref::PlaybackItemRef::Server {
+                        service: "ytmusic",
+                        item_id,
+                        ..
+                    } = crate::playback_ref::PlaybackItemRef::parse(&uid)
+                        && last_stream_prefetch_track.as_ref() != Some(&uid)
+                    {
+                        let item_id = item_id.to_string();
+                        last_stream_prefetch_track = Some(uid);
+                        let source = ctrl.active_source.peek().clone();
+                        spawn(async move {
+                            if let Err(e) = source.resolve_stream(&item_id).await {
+                                tracing::debug!(error = %e, item_id, "YT stream prefetch failed");
+                            }
+                        });
                     }
                 }
 

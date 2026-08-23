@@ -21,6 +21,29 @@
   </p>
 </div>
 
+## Fork Note
+
+I loved using Kopuz and wanted one lightweight player for my Navidrome library
+and YouTube Music, while keeping scrobbles available to services such as
+ListenBrainz. Full credit for the application goes to
+[Kopuz-org](https://github.com/Kopuz-org/kopuz), especially
+[@temidaradev](https://github.com/temidaradev), and all upstream contributors.
+
+I created this fork because YouTube Music playback on a free account repeatedly
+failed with YouTube's `LOGIN_REQUIRED` / "confirm you're not a bot" response.
+This branch adds an app-local yt-dlp fallback using an mweb GVS PoToken,
+range-backed playback, a short-lived resolved-stream cache, and next-track
+prefetching. It does not import browser credentials or commit authentication
+material.
+
+Some shared or VPN exit addresses may still be rejected by YouTube before a
+token can be issued. That remains dependent on YouTube's anti-abuse systems and
+may require changing the VPN exit. I would be glad to see the upstream
+maintainers adopt, improve, or replace this workaround with a first-party
+solution.
+
+This is an experimental fork and is not an official Kopuz release.
+
 ## About the Name
 
 The _kopuz_ is an ancient Turkic string instrument and is often considered the
